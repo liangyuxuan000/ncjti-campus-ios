@@ -1,0 +1,13 @@
+{
+  "name": "交院通",
+  "short_name": "交院通",
+  "description": "南昌交通学院课表、学习通作业、慧生活798与胖乖生活淋浴助手",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#edf6ff",
+  "theme_color": "#007aff",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

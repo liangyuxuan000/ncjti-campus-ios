@@ -1,0 +1,119 @@
+# 交院通（南昌交通学院 iOS 定制版）Codemagic 云编译配置
+# 产物为未签名 IPA，供 SideStore / AltStore / TrollStore（巨魔）安装。
+workflows:
+  ios-unsigned:
+    name: 交院通 iOS（未签名 IPA）
+    instance_type: mac_mini_m2
+    max_build_duration: 40
+
+    environment:
+      xcode: latest
+      vars:
+        SCHEME: JiaoYuanTong
+
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+
+    scripts:
+      - name: 安装 XcodeGen
+        script: |
+          set -e
+          brew install xcodegen
+          xcodegen --version
+
+      - name: 复制前端界面并注入版本号
+        script: |
+          set -e
+          rm -rf ios/app/JiaoYuanTong/web
+          cp -R web ios/app/JiaoYuanTong/web
+          python3 ios/inject_web_version.py
+          ls -1 ios/app/JiaoYuanTong/web
+
+      - name: 读取版本号
+        script: |
+          set -e
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("ios/version.json", encoding="utf-8"))
+          ver = str(d["version"]).strip()
+          build = int(d["build"])
+          if not ver or build <= 0:
+              raise SystemExit("ios/version.json 里的 version/build 不合法")
+          with open(os.environ["CM_ENV"], "a", encoding="utf-8") as f:
+              f.write("IOS_VER=%s\n" % ver)
+              f.write("IOS_BUILD=%d\n" % build)
+          print("iOS 版本：%s（build %d）" % (ver, build))
+          PY
+
+      - name: 免费 Apple ID 自签检查
+        script: |
+          set -e
+          BAD=0
+          if find ios/app -name "*.entitlements" | grep -q .; then
+            echo "发现 entitlements 文件，免费账号无法签名"
+            BAD=1
+          fi
+          for k in com.apple.developer.aps-environment \
+                   com.apple.security.application-groups \
+                   com.apple.developer.associated-domains \
+                   com.apple.developer.icloud-container-identifiers; do
+            if grep -rq "$k" ios/app/project.yml ios/app/JiaoYuanTong/Info.plist 2>/dev/null; then
+              echo "声明了付费能力 $k，免费账号无法签名"
+              BAD=1
+            fi
+          done
+          test $BAD -eq 0
+
+      - name: 生成 Xcode 工程并编译
+        script: |
+          set -e
+          cd ios/app
+          xcodegen generate
+          set +e
+          xcodebuild \
+            -project JiaoYuanTong.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$IOS_VER" \
+            CURRENT_PROJECT_VERSION="$IOS_BUILD" \
+            build > build.log 2>&1
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            grep -n "error:" build.log | head -40
+            grep -n -A 12 "The following build commands failed" build.log | head -40
+            exit $RC
+          fi
+          echo "编译通过"
+
+      - name: 打包未签名 IPA
+        script: |
+          set -e
+          cd ios/app
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP"
+          test -f "$APP/web/index.html"
+          GOT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          GOTB=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          test "$GOT" = "$IOS_VER"
+          test "$GOTB" = "$IOS_BUILD"
+
+          rm -rf Payload "JiaoYuanTong-$IOS_VER-unsigned.ipa"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "JiaoYuanTong-$IOS_VER-unsigned.ipa" Payload
+          rm -rf Payload
+          ls -lh "JiaoYuanTong-$IOS_VER-unsigned.ipa"
+          shasum -a 256 "JiaoYuanTong-$IOS_VER-unsigned.ipa"
+
+    artifacts:
+      - ios/app/*.ipa
+      - ios/app/build.log

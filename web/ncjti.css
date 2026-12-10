@@ -1,0 +1,305 @@
+/* 交院通 · 南昌交通学院 iOS 定制版补充样式（教务验证码 + 胖乖生活淋浴） */
+
+/* 精简 4 格底部导航 */
+.tabbar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+}
+
+/* 教务图形验证码输入行 */
+.jw-cap-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.jw-cap-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.jw-cap-img {
+  flex: 0 0 auto;
+  width: 108px;
+  height: 40px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--fill);
+  cursor: pointer;
+  border: .5px solid var(--line);
+}
+.jw-cap-btn {
+  flex: 0 0 auto;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: .5px solid var(--line);
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+/* 胖乖生活 · 洗澡淋浴区域 */
+.qk-sec {
+  margin-bottom: var(--gap-card, 12px);
+}
+.qk-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.qk-hd-l {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.qk-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.qk-sub {
+  font-size: 12px;
+  color: var(--sub);
+}
+.qk-hd-r {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.qk-sms-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.qk-sms-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.qk-sms-btn {
+  flex: 0 0 auto;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.qk-sms-btn:disabled {
+  opacity: .55;
+}
+.qk-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--fill);
+  margin-bottom: 10px;
+}
+.qk-stat-i {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.qk-stat-k {
+  font-size: 11px;
+  color: var(--sub);
+}
+.qk-stat-v {
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.qk-stat-acts {
+  display: flex;
+  gap: 6px;
+}
+.qk-mini-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 0;
+  background: var(--card);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.qk-mini-btn.quiet {
+  color: var(--sub);
+}
+
+/* 正在淋浴状态条 */
+.qk-live {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  margin-bottom: 10px;
+}
+.qk-live-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qk-live-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.qk-live-time {
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+.qk-live-step {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--sub);
+}
+.qk-live-stop {
+  margin-top: 10px;
+  width: 100%;
+  height: 38px;
+  border-radius: 10px;
+  border: 0;
+  background: #ff3b30;
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* 设备列表行 */
+.qk-dev {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-top: .5px solid var(--line);
+}
+.qk-dev:first-child {
+  border-top: 0;
+}
+.qk-dev-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.qk-dev-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qk-dev-id {
+  font-size: 11px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.qk-dev-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.qk-go {
+  min-height: 34px !important;
+  height: 34px;
+  padding: 0 14px !important;
+  font-size: 13px !important;
+  border-radius: 999px !important;
+}
+.qk-del {
+  background: none;
+  border: 0;
+  color: var(--sub);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+/* 手动输入编号行 */
+.qk-manual {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0;
+}
+.qk-manual input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: .5px solid var(--line);
+  background: var(--fill);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.qk-manual button {
+  flex: 0 0 auto;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 8px;
+}
+
+/* 历史记录行 */
+.qk-hist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: .5px solid var(--line);
+}
+.qk-hist-row:first-child { border-top: 0; }
+.qk-hist-l, .qk-hist-r {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.qk-hist-r {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.qk-hist-l b, .qk-hist-r b { font-size: 13px; font-weight: 600; }
+.qk-hist-l span, .qk-hist-r span { font-size: 11px; color: var(--sub); }
+
+/* 隐藏本定制版不需要的模块 */
+#wkRooms,
+#wkPair,
+#exNav,
+#exGroup,
+#pcCard,
+.cpchips,
+#wtDevNfc,
+#meHelp,
+#meAuto,
+#rowCalendar,
+#btnWidget,
+#btnFeedback,
+#btnUpdate,
+#rowPerm {
+  display: none !important;
+}

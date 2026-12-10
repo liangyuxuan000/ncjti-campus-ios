@@ -1,0 +1,127 @@
+name: Build iOS Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    name: 编译交院通 iOS（未签名 IPA）
+    runs-on: macos-15
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: 复制前端界面并注入版本号
+        run: |
+          set -e
+          rm -rf ios/app/JiaoYuanTong/web
+          cp -R web ios/app/JiaoYuanTong/web
+          python3 ios/inject_web_version.py
+          ls -la ios/app/JiaoYuanTong/web
+
+      - name: 读取 ios/version.json 版本号
+        run: |
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("ios/version.json", encoding="utf-8"))
+          ver = str(d["version"]).strip()
+          build = int(d["build"])
+          assert ver and build > 0, f"Invalid version: {ver}/{build}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"IOS_VER={ver}\n")
+              f.write(f"IOS_BUILD={build}\n")
+          print(f"Building JiaoYuanTong iOS {ver} (build {build})")
+          PY
+
+      - name: 免费 Apple ID 自签合规检查
+        run: |
+          set -e
+          BAD=0
+          if find ios/app -name "*.entitlements" | grep -q .; then
+            echo "::error::工程里出现了 entitlements 文件，免费 Apple ID 无法重签"
+            BAD=1
+          fi
+          for k in com.apple.developer.aps-environment \
+                   com.apple.security.application-groups \
+                   com.apple.developer.associated-domains \
+                   com.apple.developer.icloud-container-identifiers; do
+            if grep -rq "$k" ios/app/project.yml ios/app/JiaoYuanTong/Info.plist 2>/dev/null; then
+              echo "::error::声明了付费能力 $k，免费 Apple ID 无法重签"
+              BAD=1
+            fi
+          done
+          test $BAD -eq 0
+
+      - name: 生成 Xcode 工程并编译 Release (iphoneos)
+        run: |
+          set -e
+          cd ios/app
+          xcodegen generate
+          set +e
+          xcodebuild \
+            -project JiaoYuanTong.xcodeproj \
+            -scheme JiaoYuanTong \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$IOS_VER" \
+            CURRENT_PROJECT_VERSION="$IOS_BUILD" \
+            build > build.log 2>&1
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "================ 编译错误 ================"
+            grep -n "error:" build.log | head -50
+            echo "================ 失败汇总 ================"
+            grep -n -A 15 "The following build commands failed" build.log | head -50
+            exit $RC
+          fi
+          echo "编译通过！"
+
+      - name: 打包并校验未签名 IPA
+        run: |
+          set -e
+          cd ios/app
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP"
+          test -f "$APP/web/index.html"
+          test -f "$APP/web/ncjti.js"
+          test -f "$APP/web/qiekj.js"
+          GOT=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          GOTB=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          echo "包内版本：$GOT (build $GOTB)"
+          test "$GOT" = "$IOS_VER"
+          test "$GOTB" = "$IOS_BUILD"
+
+          rm -rf Payload "JiaoYuanTong-${IOS_VER}-unsigned.ipa"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "JiaoYuanTong-${IOS_VER}-unsigned.ipa" Payload
+          rm -rf Payload
+          ls -lh "JiaoYuanTong-${IOS_VER}-unsigned.ipa"
+          shasum -a 256 "JiaoYuanTong-${IOS_VER}-unsigned.ipa"
+
+      - name: 上传 IPA 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: JiaoYuanTong-iOS-unsigned-ipa
+          path: ios/app/JiaoYuanTong-*.ipa
+          retention-days: 30
+
+      - name: 上传编译日志（失败时排查）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: ios/app/build.log
+          retention-days: 7

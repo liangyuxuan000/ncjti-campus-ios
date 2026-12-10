@@ -1,0 +1,8 @@
+ios/app/build/
+ios/app/*.xcodeproj/
+ios/app/*.ipa
+ios/app/build.log
+ios/app/JiaoYuanTong/web/
+.DS_Store
+__pycache__/
+*.pyc
