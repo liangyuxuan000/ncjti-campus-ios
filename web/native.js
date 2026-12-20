@@ -7036,7 +7036,7 @@
       // 登录这条路没有时间桶，「先看看手机时间」在这儿是错的提示，单给一句。
       throw wErr(what === '登录' ? WATER.LOGIN_SIGN_MSG : WATER.SIGN_MSG, 'sign', code);
     }
-    if (/频繁|限流/.test(msg)) throw wErr(msg, 'limit', code);
+    if (code === -98 || /频繁|限流/.test(msg)) throw wErr(msg || '请求过于频繁', 'limit', code);
     // 平台原话「请升级最新版应用」—— 照抄显示，用户会以为**我们**这个 App 该更新。
     // 说清是慧生活那边的要求，并给出这段时间唯一的办法。
     if (/升级/.test(msg) && /应用/.test(msg)) {
@@ -7090,7 +7090,55 @@
     return null;
   }
 
-  /** accScoreRsp.limits → {refId: 已做次数}。**-1 表示不限次**。
+  var wScoreCache = {};
+  function wClearScoreCache() { wScoreCache = {}; }
+
+  /** 读取 acc-score（带 5 秒短缓存与并发合并，避免页面加载与 mission-lst 并发撞 -98 频控）。 */
+  async function wFetchAccScore(token, useApp, force) {
+    var k = (useApp ? '1:' : '0:') + String(token || '').slice(-12);
+    var now = Date.now();
+    var c = wScoreCache[k];
+    if (!force && c) {
+      if (c.promise) return await c.promise;
+      if (c.at && now - c.at < 5000) return c.data;
+    }
+    var p = (async function () {
+      var lastErr = null;
+      for (var att = 0; att < 2; att++) {
+        try {
+          var sj = await wReq('GET', '/acc/score/acc-score', token, null,
+                              useApp ? WATER.T_DEVICE : WATER.T_ACCOUNT,
+                              useApp ? WATER.V_DEVICE : WATER.V_SCORE);
+          var d = wCheck(sj) || {};
+          wScoreCache[k] = { at: Date.now(), data: d };
+          return d;
+        } catch (e) {
+          lastErr = e;
+          if (e && (e.kind === 'limit' || e.code === -98) && att === 0) {
+            await new Promise(function (r) { setTimeout(r, 3000); });
+            continue;
+          }
+          break;
+        }
+      }
+      delete wScoreCache[k];
+      throw lastErr;
+    })();
+    wScoreCache[k] = { promise: p };
+    return await p;
+  }
+
+  /** 判断 acc-score 返回的 daily.ltime 是不是昨天或更早的旧快照（防止把昨天已完成当今天）。 */
+  function wIsStaleDaily(rsp) {
+    if (!rsp || typeof rsp !== 'object' || !rsp.daily || typeof rsp.daily !== 'object') return false;
+    var lt = wMs(rsp.daily.ltime);
+    if (!lt) return false;
+    var now = new Date();
+    var todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    return lt < todayStart;
+  }
+
+  /** accScoreRsp.limits → {refId: 已做次数}。**-1 表示今日已达上限（已完成）**。
    *  **和 water.py 的 _limits 逐条对应**。 */
   function wLimits(rsp) {
     var out = {};
@@ -8392,10 +8440,7 @@
     score: async function () {
       var st = wLoad();
       var lane = wScoreLane(st);
-      var js = await wReq('GET', '/acc/score/acc-score', lane.token, null,
-                          lane.useApp ? WATER.T_DEVICE : WATER.T_ACCOUNT,
-                          lane.useApp ? WATER.V_DEVICE : WATER.V_SCORE);
-      var data = wCheck(js) || {};
+      var data = await wFetchAccScore(lane.token, lane.useApp, false);
       var rsp = wScoreRsp(data);
       if (!rsp) return { valid: null, total: null };
       var valid = wInt(rsp.validScore);
@@ -8707,25 +8752,30 @@
                      Object.keys(data).join('/') || '(空)');
         throw wErr('积分平台改了返回格式，这个版本读不出来', 'data');
       }
-      // 🔴 2026-11-28：**mission-lst 的 data 里经常没有 accScoreRsp**。
-      //    原版 IlifeApi.taskDataWithToken 每次都再取一次 acc-score，把它的
-      //    data 塞成 `mission-lst.data.accScoreRsp` —— 只有那样才拿得到
-      //    「今天每个任务做了几次」（limits）。
-      //    少了它 ⇒ used 全是 null ⇒ left 全是 null ⇒ 已经做完的任务照样
-      //    进待做队列，表现就是「明明今天都做完了，点现在试一次它一直在做」。
-      //    读不到那一次**不当成「没做」**（那会多扣一次账号），只当未知。
+      // 🔴 mission-lst 的 data.accScoreRsp 经常缺失，或带着空的 limits: []；
+      //    真实进度（每个任务今天做了几次）在 /acc/score/acc-score 里。
+      //    但 acc-score 有时会返回昨日快照（daily.ltime 早于今天零点），需过滤掉旧快照。
       var rsp = wScoreRsp(data);
-      if (!rsp || !Array.isArray(rsp.limits)) {
+      var needScoreLookup = !rsp || !Array.isArray(rsp.limits) || rsp.limits.length === 0;
+      if (needScoreLookup) {
         try {
-          var sj = await wReq('GET', '/acc/score/acc-score', token, null,
-                              useApp ? WATER.T_DEVICE : WATER.T_ACCOUNT,
-                              useApp ? WATER.V_DEVICE : WATER.V_SCORE);
-          var extra = wScoreRsp(wCheck(sj));
-          if (extra) { data.accScoreRsp = extra; rsp = extra; }
+          var sData = await wFetchAccScore(token, useApp, false);
+          var extra = wScoreRsp(sData);
+          if (extra) {
+            if (!wIsStaleDaily(extra)) {
+              data.accScoreRsp = extra;
+              rsp = extra;
+            } else if (!rsp) {
+              // 昨日快照的 limits/daily.week 不能当作今天的已完成状态，视为今日 0 完成
+              rsp = { validScore: extra.validScore, totalScore: extra.totalScore, limits: [] };
+              data.accScoreRsp = rsp;
+            }
+          }
         } catch (e) {
-          // 只是拿不到次数：任务照做（见 wtTimesOf 对「未知」的处理）
+          // 读不到 acc-score：如果 mission-lst 自己给了 rsp 就继续用它，否则保留未知
         }
       }
+      var hasLimits = !!(rsp && typeof rsp === 'object');
       var done = wLimits(rsp);
       var out = [], skipped = 0;
       for (var i = 0; i < recs.length; i++) {
@@ -8739,19 +8789,32 @@
           if (name && name.indexOf(WATER.MISSION_SKIP[k]) >= 0) { hit = true; break; }
         }
         if (hit) { skipped++; continue; }      // 原版也跳这类
+        var scoreVal = wInt(it.score);
         var limit = wInt(it.limit);
-        var used = (rid in done) ? done[rid] : null;
+        // 0 分任务或无次数任务（如玩赚广告 +0、逛一逛 +0、看资讯 +0）不参与执行，
+        // 避免白白占用 30 秒提交窗口并触发服务端 -98 频控（对齐 life-798 / deerlu）。
+        if ((scoreVal != null && scoreVal <= 0) || (limit != null && limit <= 0)) continue;
+        var rawDone = (rid in done) ? done[rid] : null;
+        var used = null;
         var left = null;
-        // 🔴 2026-11-28：`used` 读不到（limits 里没这条）时 left 必须留 null，
-        //    不能当成 0 算成「还剩 limit 次」—— 那正好把昨天的报障放回来。
-        //    **和 water.py 的 missions() 逐条对应**。
-        if (limit != null && limit > 0 && used != null && used !== -1) {
-          left = Math.max(0, limit - used);
+        if (rawDone != null) {
+          if (rawDone < 0) {
+            // 官方协议：limits 中 limit === -1 表示今日已达上限（已完成），不是「不限次」
+            used = (limit != null && limit > 0) ? limit : -1;
+            left = 0;
+          } else {
+            used = rawDone;
+            if (limit != null && limit > 0) left = Math.max(0, limit - used);
+          }
+        } else if (hasLimits) {
+          // 官方协议：accScoreRsp 正常返回但 limits 中不含该 refId = 今日尚未完成过（0 次）
+          used = 0;
+          if (limit != null && limit > 0) left = limit;
         }
         out.push({
           refId: rid,
           name: name || rid,
-          score: wInt(it.score),
+          score: scoreVal,
           limit: limit,
           used: used,
           left: left,
@@ -8775,7 +8838,7 @@
       }
       var dev = wAcct(st, 'device'), sco = wAcct(st, 'score');
       var lanes = {}, errs = {}, items = [], skipped = 0, daily = null;
-      // 顺序：积分平台在前（原版 merge 也是先 main 后 app，同 refId 以 main 为准）
+      // 顺序：积分平台在前（原版 merge 也是先 main 后 app，同 refId 以有效分值优先）
       var plan = [
         { lane: 'score', tok: sco ? sco.token : null, useApp: false },
         { lane: 'device', tok: dev ? dev.token : null, useApp: true }
@@ -8783,6 +8846,9 @@
       for (var i = 0; i < plan.length; i++) {
         var p = plan[i];
         if (!p.tok) { lanes[p.lane] = 'missing'; continue; }
+        if (i > 0 && lanes[plan[0].lane] === 'ok') {
+          await new Promise(function (r) { setTimeout(r, 300); });
+        }
         var got;
         try {
           got = await WaterApi.missions(p.tok, p.useApp);
@@ -8800,12 +8866,19 @@
           items.push(it);
         }
       }
-      // 按 refId 去重，先到的留下
-      var seen = {}, uniq = [];
+      // 按 refId 去重；同 refId 若后者有效而前者无效则替换
+      var seenIdx = {}, uniq = [];
       for (var k = 0; k < items.length; k++) {
-        if (seen[items[k].refId]) continue;
-        seen[items[k].refId] = 1;
-        uniq.push(items[k]);
+        var cur = items[k];
+        if (cur.refId in seenIdx) {
+          var prev = uniq[seenIdx[cur.refId]];
+          var prevOk = (prev.score > 0 && prev.limit > 0);
+          var curOk = (cur.score > 0 && cur.limit > 0);
+          if (!prevOk && curOk) uniq[seenIdx[cur.refId]] = cur;
+          continue;
+        }
+        seenIdx[cur.refId] = uniq.length;
+        uniq.push(cur);
       }
       var anyOk = false, ks = Object.keys(lanes);
       for (var m = 0; m < ks.length; m++) if (lanes[ks[m]] === 'ok') anyOk = true;
@@ -8875,6 +8948,7 @@
       var js = await wReq('POST', '/acc/score/score-send' + q, lane.token, body,
                           useApp ? WATER.T_DEVICE : WATER.T_ACCOUNT,
                           useApp ? WATER.V_DEVICE : WATER.V_SCORE);
+      wClearScoreCache();
       return wDoneResult(js, '任务');
     },
 
@@ -8913,6 +8987,7 @@
       var js = await wReq('POST', '/acc/score/score-send' + q, lane.token, body,
                           useApp ? WATER.T_DEVICE : WATER.T_ACCOUNT,
                           useApp ? WATER.V_DEVICE : WATER.V_SCORE);
+      wClearScoreCache();
       return wDoneResult(js, '签到');
     }
   };
@@ -8927,7 +9002,10 @@
     if (code === -99) throw wErr('登录已过期，请重新登录', 'auth', code);
     var msg = String((js && js.msg) || '').trim();
     if (/签名|验签|sign/i.test(msg)) throw wErr(WATER.SIGN_MSG, 'sign', code);
-    if (/频繁|限流/.test(msg)) throw wErr(msg, 'limit', code);
+    if (code === -98 || /频繁|限流/.test(msg)) throw wErr(msg || '请求过于频繁', 'limit', code);
+    if (/升级/.test(msg) && /应用/.test(msg)) {
+      throw wErr('慧生活要求升级最新版 App，暂时无法接入', 'client', code);
+    }
     throw wErr(msg || (what + '没成功'), 'biz', code);
   }
 

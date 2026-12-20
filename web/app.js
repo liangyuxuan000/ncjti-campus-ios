@@ -24409,18 +24409,10 @@ function wtRunnableRows() {
   return wtTaskRows().filter((x) => {
     // 签到：平台说今天签过了，就不算这一轮待做
     if (x.kind === 'signin' && x.signed) return false;
-    // 🔴 0.35.0：剩余次数被平台算成 0，就是「今天做完了」。
-    //    以前只认签到那一行，于是八个任务全跑完、每一行都写着「已完成」，
-    //    上面的计数还写着「待做 8 个」—— 同一张卡里两句话互相打架，
-    //    用户会以为「一键完成」没生效。
-    //    left 是后端用 limit - used 算出来的；None 表示「不限次」或「读不到」，
-    //    那种**不能**当成做完了。
+    // 0 分任务或无次数任务不参与提交，避免白占 30 秒提交窗口触发 -98 频控
+    if (x.kind !== 'signin' && typeof x.score === 'number' && x.score <= 0) return false;
+    if (x.kind !== 'signin' && typeof x.limit === 'number' && x.limit <= 0) return false;
     if (typeof x.left === 'number' && x.left <= 0) return false;
-    // 🔴 0.49.0：本机记着今天做完了的也不再算待做。
-    //    服务端的「已做次数」并不总是立刻跟着变，只信它的话，用户关掉 App
-    //    再打开就会看到一个「待做 8 个」的全新页面（他刚才明明做完了）。
-    //    这条和上一条不重复：上一条是**平台说**做完了，这条是**我们眼看着**
-    //    做完了 —— 两种来源都要认。
     if (wtDoneHas(x.refId)) return false;
     return true;
   });
@@ -24536,8 +24528,7 @@ function wtPaintMissions() {
       : doneNow ? ''
       : (typeof it.left === 'number' && isFinite(it.left))
         ? '<span class="wtmission-l">剩 ' + it.left + ' 次</span>'
-        : (it.used === -1 ? '<span class="wtmission-l">不限次</span>'
-          : (typeof it.limit === 'number' && it.limit > 0)
+        : ((typeof it.limit === 'number' && it.limit > 0)
             ? '<span class="wtmission-l">次数没读到</span>'
             : '');
     return '<div class="wtmission' + (WT.cur === it.refId ? ' on' : '')
@@ -24703,17 +24694,10 @@ const wtSleep = (ms) => new Promise((res) => { setTimeout(res, ms); });
  *  等待期间每秒更新一次倒计时，并且**随时可以停** —— 让用户干等 30 秒
  *  看着屏幕不动，他会以为卡死了。
  *  返回 false = 用户点了「停」，调用方应该收工。 */
-async function wtPace(ms) {
-  // 🔴 后台那一路**必须一次睡完**，不能像前台那样「每 250ms 醒一次看时间」。
-  //
-  //    原因是 WebView 不在窗口上时，Chromium 把它当隐藏页面，`setTimeout`
-  //    会被拉到至少 1 秒一次。前台那圈 `while` 循环跑 120 次 = 120 秒，
-  //    30 秒的等待变成两分钟；十几次提交叠起来就是二十多分钟 ——
-  //    而系统给单个后台任务的上限是 9 分钟，所以**永远跑不完**。
-  //    这正是用户说的「积分任务仍然无法后台进行」。
-  //
-  //    一次 `setTimeout(30000)` 只被拉长一次（而且长定时器基本不受节流影响，
-  //    被节流的主要是 1 秒以内的短定时器），误差是几秒不是几倍。
+const WT_LAST_SUBMIT_AT = {};
+const WT_RETRY_LIMIT_MS = 60000;
+
+async function wtPace(ms, tpl) {
   if (BG_MODE) {
     if (ms > 0) await wtSleep(ms);
     return !WT.runStop;
@@ -24728,9 +24712,9 @@ async function wtPace(ms) {
     const left = Math.ceil((endAt - Date.now()) / 1000);
     if (box) {
       box.hidden = false;
-      // 光写「等 3 秒再提交下一个」像是在拖时间 —— 得说清是平台在限流，
-      // 不是我们慢。这句话只在倒计时那几秒里出现，过了就消失。
-      box.textContent = '等 ' + left + ' 秒（连着提交平台会冻结）';
+      box.textContent = tpl
+        ? tpl.replace('{s}', String(left))
+        : ('等 ' + left + ' 秒（连着提交平台会冻结）');
     }
     await wtSleep(250);
   }
@@ -24976,17 +24960,21 @@ async function wtRunCurrent() {
   let done = 0, fails = 0, stopped = false, firstErr = '', authOut = false;
   let quotaOut = 0;      // 有几个任务是「第二次就被平台拒了」= 剩余次数已经到底
   let alreadyN = 0;      // 平台说「今天已经做过了」的任务数（不是失败）
-  let needPace = false;  // 两次提交之间至少 30 秒，第一次之前不用等
+  let needPace = false;  // 两次提交之间至少 30 秒，跨轮也会按上次提交时间补足间隔
   let stopAll = false;
+  const gapMs = Math.max(0, Number(WT.runGap) || 30000);
 
   // 🔴 0.40.3：外层是任务，内层是「这个任务做第几次」。
   for (let i = 0; i < plan.length && !stopAll; i += 1) {
     const it = plan[i].it, n = plan[i].n;
+    const paceKey = wtDoneKey() + ':' + (it.platform || 'score');
     let okCount = 0;      // 这个任务成功提交了几次
+    let taskQuotaHit = false;
     for (let k = 0; k < n; k += 1) {
-      // 等 30 秒放在**每次提交之前**（第一次除外）：这样无论上一条是成功、
-      // 失败还是跳出，两次真实提交之间都隔着够长的时间。停下指令也在里面看。
-      if (needPace && !(await wtPace(WT.runGap || 30000))) {
+      // 跨轮与同轮统一限速：距同账号同通道上次真实提交不足 30 秒时自动补足等待
+      const lastAt = WT_LAST_SUBMIT_AT[paceKey] || 0;
+      const remainMs = needPace ? gapMs : Math.max(0, gapMs - (Date.now() - lastAt));
+      if (remainMs > 0 && !(await wtPace(remainMs))) {
         stopped = true; stopAll = true; break;
       }
       needPace = true;
@@ -24999,11 +24987,21 @@ async function wtRunCurrent() {
       let bad = '', kind = '';
       {
         // 请求体、签名、错误分档全在 wtSubmitOne 里（后台也调它）。
-        const r0 = await wtSubmitOne(it);
+        WT_LAST_SUBMIT_AT[paceKey] = Date.now();
+        let r0 = await wtSubmitOne(it);
+        // 遇到服务端 -98 / HTTP 202（请求过于频繁）：对齐 life-798 / deerlu，
+        // 自动退避等待 60 秒后重试一次（等待期间随时可点停下）。
+        if (!r0.ok && !r0.already && r0.kind === 'limit') {
+          if (!(await wtPace(WT_RETRY_LIMIT_MS, '请求过于频繁，等 {s} 秒后自动重试一次'))) {
+            stopped = true; stopAll = true; break;
+          }
+          WT_LAST_SUBMIT_AT[paceKey] = Date.now();
+          r0 = await wtSubmitOne(it);
+        }
         if (r0.already) {
           // 平台说「今天已经做过了」：这一条到此为止，不再试剩下那几次。
-          // 不记失败 —— 账号、网络都没问题，只是今天真的做完了。
           alreadyN += 1;
+          taskQuotaHit = true;
           wtDoneMark(it.refId);
           WT.run[it.refId] = 'ok';
           okCount += 1;
@@ -25013,13 +25011,6 @@ async function wtRunCurrent() {
           done += 1;
           okCount += 1;
           fails = 0;                 // 成功一次就重置，判的是「连续」失败
-          // 🔴 0.49.0：成功一次就落盘记一笔，**不等整轮跑完**。
-          //    中途点「停」/ 断网 / 被平台拦下时，已经成功的那些也算数 ——
-          //    不记的话用户重开 App 会看到它们又变回「待做」。
-          wtDoneMark(it.refId);
-          // 0.50.0：把这一次挣到的分记进「本次新增」，界面上的「可用」
-          // 就是 `35+25` 那个样子。分值按**任务列表里写的**算 —— 平台最后
-          // 给多少，跑完重读积分才知道（所以它不是账，是进度）。
           if (typeof it.score === 'number' && isFinite(it.score) && it.score > 0) {
             WT.runGain += it.score;
             wtPaintScore();
@@ -25034,17 +25025,16 @@ async function wtRunCurrent() {
       if (bad) {
         if (!firstErr) {
           firstErr = bad;
-          // 🔴 2026-12-04：前台这一路原来**一次都不上报** —— 用户说
-          //    「积分任务没法完成」，我们手上只有他一句转述，连平台原话
-          //    都拿不到（后台那一路是报的，可多数人用的是前台那颗按钮）。
-          //    一轮只报第一条：同一种失败报八遍只会把 /r 的日上限吃光。
           reportProblem('water_task', 'do_' + (kind || 'x'), bad, 'campus');
         }
         if (kind === 'auth') authOut = true;
-        if (k > 0) {
+        if (kind === 'limit') {
+          // 重试一次后仍受限：跳过本任务剩余次数，继续下一个任务，不中止整轮
+          if (okCount === 0) WT.run[it.refId] = 'bad';
+        } else if (k > 0) {
           // 第二次以后被拒 = 这个任务的次数比列表里显示的少（平台当天只剩这么多次）。
-          // 这是**可预期**的，不是账号坏了：不计入「连续失败」，也不再重试这个任务。
           quotaOut += 1;
+          taskQuotaHit = true;
         } else {
           fails += 1;
           WT.run[it.refId] = 'bad';
@@ -25053,9 +25043,14 @@ async function wtRunCurrent() {
       }
       wtPaintMissions();
     }
-    // 一个任务全部做完才标「已完成」：做 5 次的那个在第 1 次成功后
-    // 就标上的话，后面 4 次还在跑，界面却已经说做完了。
-    if (okCount > 0) WT.run[it.refId] = 'ok';
+    // 只有整条任务本轮全部做完（或平台明确说额度用完）才落盘记「今日已完成」，
+    // 避免多轮任务在第 1 次成功就提前锁死导致剩余次数无法续做。
+    if (okCount >= n || taskQuotaHit) {
+      wtDoneMark(it.refId);
+      WT.run[it.refId] = 'ok';
+    } else if (okCount > 0) {
+      WT.run[it.refId] = 'ok';
+    }
     WT.cur = '';
     wtPaintMissions();
     if (authOut) { wtExpire(); stopped = true; break; }
@@ -29288,6 +29283,8 @@ async function bgWtInit() {
     plan: plan, i: 0, done: 0, fails: 0, firstErr: '', kind: '',
     already: 0,             // 平台说「今天已经做过了」的条数（不是失败）
     skipIds: {},            // 这些任务今天已经到次数了，剩下的排队项直接跳过
+    retried: {},            // 遇到 -98 频控已重试过一次的排队项，避免无限重试
+    nextGap: 0,             // 频控退避时的下一次等待时长（60 秒）
     home: home || seq[0],
     beforeMap: beforeMap,
     atKey: '',              // 现在这一批是哪个账号的（提交前切过去用）
@@ -29301,7 +29298,7 @@ async function bgWtInit() {
 /** 下一小步：到点了就交一次；没到点、或者还在等平台那 30 秒，直接返回 null。 */
 async function bgWtNext() {
   const S = BG_WT;
-  const gap = Math.max(0, Number(WT.runGap) || 30000);
+  const gap = Math.max(0, Number(S.nextGap) || Number(WT.runGap) || 30000);
   const now = Date.now();
   // 🔴 时间预算用完了就收尾，**不再开新的提交**（2026-11-29）。
   //    放在等 30 秒那个判断**前面**：预算到了就别再等，直接交回结论
@@ -29309,6 +29306,7 @@ async function bgWtNext() {
   //    收尾时 bgWtDone 会数「还剩几项」，原生据此 20 分钟后再来一批。
   if (S.t0 && now - S.t0 >= BG_WT_BUDGET_MS) return await bgWtDone(true);
   if (S.lastAt && now - S.lastAt < gap) return null;
+  S.nextGap = 0;
   // 已经到次数的任务，它剩下的排队项一次性跳过（不改 i 以外的任何东西）。
   while (S.i < S.plan.length && S.skipIds[S.plan[S.i].it.refId]) S.i += 1;
   if (S.i >= S.plan.length) return await bgWtDone();
@@ -29324,29 +29322,42 @@ async function bgWtNext() {
     S.atKey = cell.key;
   }
   const it = cell.it;
+  const idx = S.i;
   S.i += 1;
   S.lastAt = now;
   const r = await wtSubmitOne(it);
   if (r.already) {
-    // 🔴 平台说「今天已经做过了」：记成完成（本机也要记，不然下一次还排它），
-    //    并且把这条任务剩下的所有排队项丢掉。这不是失败 —— 别走下面那套
-    //    「连续两次失败就停」，那会把「今天做完了」记成「账号出问题」。
     S.already += 1;
     S.skipIds[it.refId] = 1;
     wtDoneMark(it.refId);
-    // 没有真的提交，就不必等那 30 秒（限速是给真提交留的）。
-    // 不等的话，「今天都做完了」能在几秒内走完；等的话要走满 4 分钟，
-    // 用户看到的就是通知上「一直在做」。
     S.lastAt = 0;
   } else if (r.ok) {
     S.done += 1;
     S.fails = 0;
-    wtDoneMark(it.refId);
+    // 只有这一项在当前账号队列中已无后续轮次时才标今日已完成
+    let moreForSame = false;
+    for (let j = S.i; j < S.plan.length; j += 1) {
+      if (S.plan[j].key === cell.key && S.plan[j].it.refId === it.refId) {
+        moreForSame = true;
+        break;
+      }
+    }
+    if (!moreForSame) wtDoneMark(it.refId);
+  } else if (r.kind === 'limit') {
+    const rk = cell.key + ':' + it.refId + ':' + idx;
+    if (!S.retried[rk]) {
+      // 首次遇到 -98 频控：退回这一项，60 秒后重试一次
+      S.retried[rk] = 1;
+      S.i = idx;
+      S.nextGap = WT_RETRY_LIMIT_MS;
+    } else {
+      // 重试仍受限：跳过本任务剩余次数，继续其他任务
+      S.skipIds[it.refId] = 1;
+      if (!S.firstErr) { S.firstErr = r.error; S.kind = r.kind; }
+    }
   } else {
     S.fails += 1;
     if (!S.firstErr) { S.firstErr = r.error; S.kind = r.kind; }
-    // 🔴 和前台同一套：登录过期立刻停；连着两次失败也停 ——
-    //    原项目 README 自己写着「出现异常时请停止任务，勿反复运行期待自动恢复」。
     if (r.kind === 'auth' || S.fails >= 2) S.i = S.plan.length;
   }
   return null;
